@@ -25,7 +25,19 @@ async function main() {
     isRunning = false;
   });
 
+  let iteration = 0;
   while (isRunning) {
+    // Roughly once a minute: auto-publish post-session summaries past their 24h review window.
+    if (iteration++ % 20 === 0) {
+      try {
+        const { SessionDistiller } = await import("../lib/mentorship/session-distiller");
+        const n = await SessionDistiller.publishDue(50);
+        if (n > 0) console.log(`[Outbox Worker Daemon] Auto-published ${n} session summaries.`);
+      } catch (err) {
+        console.error("[Outbox Worker Daemon] Session summary auto-publish failed:", err);
+      }
+    }
+
     try {
       const result = await processOutboxBatch(BATCH_SIZE);
       if (result.processed > 0 || result.errors > 0) {

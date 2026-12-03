@@ -741,6 +741,7 @@ export class ModelProviderRouter {
       : ["gemini-3.5-flash", "gemini-2.5-flash", "gemini-flash-latest", "gemini-3.8-flash"];
 
     let lastError: Error | null = null;
+    let truncatedResult: ProviderCompletionResult | null = null;
     for (const apiKey of geminiKeys) {
       for (const model of candidateModels) {
         // SECURITY: key goes in the x-goog-api-key header, not the URL, so it never
@@ -821,7 +822,7 @@ export class ModelProviderRouter {
           const tokenUsage: TokenUsage = { promptTokens, completionTokens, totalTokens };
           const cost = this.calculateCost("gemini", promptTokens, completionTokens);
 
-          return {
+          const result: ProviderCompletionResult = {
             requestId,
             content: text,
             provider: "gemini",
@@ -834,6 +835,17 @@ export class ModelProviderRouter {
             isFallback: false,
             rawResponse: data,
           };
+
+          // A reply that hit the output limit stops mid-sentence (seen live: "...and prioritize").
+          // Thinking models spend part of maxOutputTokens on hidden reasoning, so this can happen
+          // even for short answers. Try the next model; keep this one only as a last resort.
+          if (data?.candidates?.[0]?.finishReason === "MAX_TOKENS") {
+            truncatedResult = truncatedResult ?? result;
+            lastError = new Error(`Gemini ${model} reply truncated (MAX_TOKENS)`);
+            continue;
+          }
+
+          return result;
         } catch (err: any) {
           clearTimeout(timeout);
           lastError = err;
@@ -842,6 +854,10 @@ export class ModelProviderRouter {
       }
     }
 
+    if (truncatedResult) {
+      console.warn("[ModelRouter] All Gemini candidates truncated; returning best partial reply.");
+      return truncatedResult;
+    }
     throw lastError || new Error("Gemini invocation failed across all candidate keys and models.");
   }
 

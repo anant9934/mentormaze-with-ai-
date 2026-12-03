@@ -227,6 +227,14 @@ export class PermissionAwareContextBuilder {
       const { sql } = await import("drizzle-orm");
       const db = await getDb();
       if (db) {
+        // Publish any post-session summary past its review window first, so the student's
+        // next turn sees it even if the background worker isn't running.
+        try {
+          const { SessionDistiller } = await import("@/lib/mentorship/session-distiller");
+          await SessionDistiller.publishDue(5, studentUserId);
+        } catch {
+          /* non-fatal */
+        }
         const res: any = await db.execute(sql`
           SELECT
             sn.booking_id            AS "bookingId",
