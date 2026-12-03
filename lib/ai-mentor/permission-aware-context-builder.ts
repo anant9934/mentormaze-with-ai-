@@ -32,6 +32,24 @@ export interface ClassifiedEvidenceCollection {
   unverifiedHypotheses: string[];
 }
 
+/**
+ * Guidance a human mentor gave in a real session (from session_notes).
+ * Human directives outrank ASTRION's own assumptions (the "priority override" rule).
+ * NEVER includes mentor_private_notes, which are confidential to the mentor and admins.
+ */
+export interface HumanMentorGuidance {
+  bookingId: string;
+  mentorName: string;
+  sessionDate: string;
+  topic: string;
+  summary?: string;
+  recommendations: string[];
+  developmentGaps: string[];
+  strengths: string[];
+  openActionItems: string[];
+  nextSessionFocus?: string;
+}
+
 export interface AuthorizedStudentContext {
   studentUserId: string;
   displayName: string;
@@ -54,6 +72,8 @@ export interface AuthorizedStudentContext {
   activeGoal?: StudentGoalRecord;
   allActiveGoals?: StudentGoalRecord[];
   sanitizedBriefingMarkdown: string;
+  /** Most recent first; at most 3 sessions. Empty when there are none (never fabricated). */
+  humanMentorGuidance: HumanMentorGuidance[];
   timestamp: string;
   consentOverride?: { shareWithMentors?: boolean; useForPersonalization?: boolean };
 }
@@ -74,7 +94,8 @@ export class PermissionAwareContextBuilder {
       .replace(/\bsystem\s*:/gi, "data_sys:") // Neutralize role injection markers
       .replace(/\bassistant\s*:/gi, "data_asst:")
       .replace(/\badmin\s*:/gi, "data_adm:")
-      .replace(/<\/?(?:untrusted_student_context|script|iframe)[^>]*>/gi, "") // Neutralize spoofed wrapper tags
+      // Neutralize spoofed wrapper tags (every tag our prompts use to fence data)
+      .replace(/<\/?\s*(?:untrusted_student_context|human_mentor_directives|system|instructions?|script|iframe)\b[^>]*>/gi, "")
       .trim();
   }
 
@@ -140,6 +161,7 @@ export class PermissionAwareContextBuilder {
         activeMilestones: [],
         sanitizedBriefingMarkdown: `### 👤 Student Context (Unpersonalized)
 [Notice: Context personalization is disabled because consent for purpose '${purpose}' is not active or has been revoked by the student.]`,
+        humanMentorGuidance: [],
         timestamp: now,
         consentOverride: options.consentOverride,
       };
@@ -197,47 +219,66 @@ export class PermissionAwareContextBuilder {
       unverifiedHypotheses.push(`System Working Hypothesis: ${hyp}`);
     }
 
-    // Include Verified Human Mentor Guidance from Session Notes
+    // Include Verified Human Mentor Guidance from Session Notes (Human → AI loop).
+    // One join, newest first. mentor_private_notes is deliberately NOT selected.
+    const humanMentorGuidance: HumanMentorGuidance[] = [];
     try {
       const { getDb } = await import("@/lib/db");
-      const { bookings, sessionNotes } = await import("@/lib/db/schema");
-      const { eq, desc } = await import("drizzle-orm");
+      const { sql } = await import("drizzle-orm");
       const db = await getDb();
       if (db) {
-        const studentBookings = await db
-          .select({ id: bookings.id })
-          .from(bookings)
-          .where(eq(bookings.studentUserId, studentUserId))
-          .limit(5);
-        if (studentBookings.length > 0) {
-          const bIds = studentBookings.map((b: any) => b.id);
-          const notes = await db
-            .select()
-            .from(sessionNotes)
-            .where(eq(sessionNotes.studentUserId, studentUserId))
-            .orderBy(desc(sessionNotes.createdAt))
-            .limit(5);
-          const relevantNotes = notes.filter((n: any) => bIds.includes(n.bookingId));
-          for (const note of relevantNotes) {
-            const strengths = note.observedStrengths as string[] | undefined;
-            if (Array.isArray(strengths)) {
-              for (const s of strengths) {
-                confirmedFacts.push(`Verified Human Mentor Strength: ${s}`);
-              }
-            }
-            const gaps = note.developmentGaps as string[] | undefined;
-            if (Array.isArray(gaps)) {
-              for (const g of gaps) {
-                confirmedFacts.push(`Verified Human Mentor Development Area: ${g}`);
-              }
-            }
-            const recs = note.recommendedActions as string[] | undefined;
-            if (Array.isArray(recs)) {
-              for (const r of recs) {
-                confirmedFacts.push(`Human Mentor Recommendation: ${r}`);
-              }
-            }
-          }
+        const res: any = await db.execute(sql`
+          SELECT
+            sn.booking_id            AS "bookingId",
+            sn.session_agenda        AS "agenda",
+            sn.student_visible_summary AS "summary",
+            sn.shared_action_items   AS "actionItems",
+            sn.observed_strengths    AS "strengths",
+            sn.development_gaps      AS "gaps",
+            sn.recommended_actions   AS "recommendations",
+            sn.next_session_focus    AS "nextFocus",
+            sn.created_at            AS "createdAt",
+            b.service_type           AS "serviceType",
+            u.display_name           AS "mentorName"
+          FROM session_notes sn
+          JOIN bookings b ON b.id = sn.booking_id
+          LEFT JOIN mentor_profiles mp ON mp.id = sn.mentor_profile_id
+          LEFT JOIN users u ON u.id = mp.user_id
+          WHERE sn.student_user_id = ${studentUserId}
+            AND b.student_user_id = ${studentUserId}
+          ORDER BY sn.created_at DESC
+          LIMIT 3;
+        `);
+        const rows: any[] = res?.rows || res || [];
+        const strList = (v: unknown): string[] =>
+          Array.isArray(v) ? v.filter((x) => typeof x === "string" && x.trim()).map((x) => String(x).trim()) : [];
+
+        for (const note of rows) {
+          const strengths = strList(note.strengths);
+          const gaps = strList(note.gaps);
+          const recs = strList(note.recommendations);
+          for (const s of strengths) confirmedFacts.push(`Verified Human Mentor Strength: ${s}`);
+          for (const g of gaps) confirmedFacts.push(`Verified Human Mentor Development Area: ${g}`);
+          for (const r of recs) confirmedFacts.push(`Human Mentor Recommendation: ${r}`);
+
+          const openItems = Array.isArray(note.actionItems)
+            ? note.actionItems
+                .filter((a: any) => a && typeof a.item === "string" && !a.completed)
+                .map((a: any) => String(a.item).trim())
+            : [];
+
+          humanMentorGuidance.push({
+            bookingId: String(note.bookingId),
+            mentorName: note.mentorName || "Your mentor",
+            sessionDate: new Date(note.createdAt).toISOString(),
+            topic: note.agenda || note.serviceType || "1:1 mentorship session",
+            summary: note.summary || undefined,
+            recommendations: recs,
+            developmentGaps: gaps,
+            strengths,
+            openActionItems: openItems,
+            nextSessionFocus: note.nextFocus || undefined,
+          });
         }
       }
     } catch {
@@ -324,6 +365,7 @@ export class PermissionAwareContextBuilder {
       relevantProjects,
       activeMilestones: graph.career.activeMilestones,
       sanitizedBriefingMarkdown: briefingMarkdown,
+      humanMentorGuidance,
       timestamp: now,
       consentOverride: options.consentOverride,
     };
@@ -401,10 +443,11 @@ ${data.activeMilestones.map((m) => `  * Week ${m.weekNumber}: ${sanitize(m.title
       weakSkills: ctx.classifiedEvidence.confirmedFacts
         .filter((f) => f.includes("Confirmed Knowledge Gap"))
         .map((f) => f.replace("Confirmed Knowledge Gap: ", "")),
-      recentMistakes: [
-        "Neglected negative number edge cases in Two-Pointers sum array",
-        "Assumed Array.includes was O(1) instead of linear O(N) inside loop",
-      ],
+      // Real data only. These were previously hardcoded and identical for every student,
+      // which made ASTRION reference mistakes and sessions that never happened.
+      recentMistakes: ctx.classifiedEvidence.systemInferences
+        .filter((f) => /mistake|misconception|error/i.test(f))
+        .slice(0, 3),
       activeProjects: ctx.relevantProjects.map((p) => ({
         id: p.id,
         title: p.title,
@@ -412,25 +455,20 @@ ${data.activeMilestones.map((m) => `  * Week ${m.weekNumber}: ${sanitize(m.title
         sourceSystem: p.sourceSystem as any,
       })),
       humanMentorshipHistory: shareWithMentors
-        ? [
-            {
-              sessionId: "bkg-seed-1",
-              mentorName: "Priya Sharma (Staff Engineer @ Google)",
-              topic: "SDE-1 Placement Readiness & High-Scale Caching",
-              actionItemsCount: 2,
-              mentorFeedbackSummary: "Good communication; focus on time complexity justifications before coding.",
-            },
-          ]
+        ? (ctx.humanMentorGuidance || []).map((g) => ({
+            sessionId: g.bookingId,
+            mentorName: g.mentorName,
+            topic: g.topic,
+            actionItemsCount: g.openActionItems.length,
+            mentorFeedbackSummary: g.summary,
+            sessionDate: g.sessionDate,
+            recommendations: g.recommendations,
+            openActionItems: g.openActionItems,
+            nextSessionFocus: g.nextSessionFocus,
+          }))
         : [],
-      mockInterviewScorecard: {
-        overallScore: 8.2,
-        rubricHighlights: [
-          "Problem Solving: 8.5/10",
-          "Code Quality: 8.0/10",
-          "System Design: 7.5/10",
-          "Communication: 8.8/10",
-        ],
-      },
+      // No fabricated scorecard: only set when a real evaluation exists.
+      mockInterviewScorecard: undefined,
       preferredLanguage: ctx.preferredLanguage as any,
       consentScope: {
         shareWithMentors,

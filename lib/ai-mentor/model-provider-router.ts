@@ -743,7 +743,9 @@ export class ModelProviderRouter {
     let lastError: Error | null = null;
     for (const apiKey of geminiKeys) {
       for (const model of candidateModels) {
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+        // SECURITY: key goes in the x-goog-api-key header, not the URL, so it never
+        // lands in proxy/access logs or error messages that echo the request URL.
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
 
         const controller = new AbortController();
         const timeout = setTimeout(
@@ -764,7 +766,7 @@ export class ModelProviderRouter {
 
           const response = await fetch(url, {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
             signal: controller.signal,
             body: JSON.stringify({
               systemInstruction: { parts: [{ text: payload.systemPrompt }] },
@@ -773,6 +775,13 @@ export class ModelProviderRouter {
                 temperature: payload.temperature ?? 0.3,
                 maxOutputTokens: payload.maxTokens ?? 2048,
               },
+              // Model-side guardrails on top of our own input checks (students may be minors).
+              safetySettings: [
+                { category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_MEDIUM_AND_ABOVE" },
+                { category: "HARM_CATEGORY_HATE_SPEECH", threshold: "BLOCK_MEDIUM_AND_ABOVE" },
+                { category: "HARM_CATEGORY_SEXUALLY_EXPLICIT", threshold: "BLOCK_LOW_AND_ABOVE" },
+                { category: "HARM_CATEGORY_DANGEROUS_CONTENT", threshold: "BLOCK_MEDIUM_AND_ABOVE" },
+              ],
             }),
           });
 
@@ -790,7 +799,19 @@ export class ModelProviderRouter {
           }
 
           const data = await response.json();
-          const text = data?.candidates?.[0]?.content?.parts?.[0]?.text || "";
+          // Join every non-"thought" text part (answers can be split across parts).
+          const parts: any[] = data?.candidates?.[0]?.content?.parts || [];
+          const text = parts
+            .filter((p) => typeof p?.text === "string" && !p.thought)
+            .map((p) => p.text)
+            .join("");
+          if (!text.trim()) {
+            // Blocked by safety filters or an empty candidate: try the next model/key,
+            // and ultimately fall back to the deterministic engine, never return blank text.
+            const reason = data?.candidates?.[0]?.finishReason || data?.promptFeedback?.blockReason || "EMPTY";
+            lastError = new Error(`Gemini returned no text (${reason})`);
+            continue;
+          }
           const elapsed = Number((performance.now() - t0).toFixed(2));
           
           const promptTokens = data?.usageMetadata?.promptTokenCount || Math.round(payload.systemPrompt.length / 4);

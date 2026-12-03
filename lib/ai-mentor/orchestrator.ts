@@ -79,6 +79,45 @@ export interface OrchestratorTurnInput {
   inferenceMode?: "generative" | "deterministic" | "fine-tuned-2b" | "pedagogical_core";
 }
 
+/** Short-term memory: how many prior messages go to the model each turn. */
+const HISTORY_TURNS = 12;
+const HISTORY_MESSAGE_MAX_CHARS = 4000;
+
+/**
+ * Builds the conversation history sent to the LLM.
+ *
+ * SECURITY: history used to come straight from the request body, so a client could forge
+ * "assistant" turns (a classic jailbreak: put words in the model's mouth) and send unbounded
+ * text. Now:
+ *  - with a conversationId, history is loaded from our own store (ownership-checked);
+ *  - otherwise client history is accepted but only the last N turns, each length-capped;
+ *  - every message is run through the same injection/PII guard as the live message.
+ */
+export async function buildTrustedHistory(
+  input: OrchestratorTurnInput
+): Promise<{ role: "user" | "assistant"; content: string }[]> {
+  let raw: { role: string; content: string }[] = [];
+
+  if (input.conversationId) {
+    try {
+      const stored = await ConversationStore.getMessagesAsync(input.studentUserId, input.conversationId, 500);
+      raw = stored.map((m) => ({ role: m.role, content: m.content }));
+    } catch {
+      raw = []; // not the owner / not found: use nothing rather than client-supplied data
+    }
+  } else if (Array.isArray(input.conversationHistory)) {
+    raw = input.conversationHistory;
+  }
+
+  return raw
+    .filter((m) => (m?.role === "user" || m?.role === "assistant") && typeof m.content === "string" && m.content.trim())
+    .slice(-HISTORY_TURNS)
+    .map((m) => ({
+      role: m.role as "user" | "assistant",
+      content: SafetyGuardrails.inspectInput(m.content.slice(0, HISTORY_MESSAGE_MAX_CHARS)).sanitizedText,
+    }));
+}
+
 export class AIMentorOrchestrator {
   /**
    * Alias for processTurn to satisfy turn handling contract
@@ -401,10 +440,7 @@ ${ragPayload.retrievedEvidenceText || "No matching knowledge indexed; rely on ve
       inferenceMode = "deterministic";
     } else {
       // General Hybrid LLM Router Path
-      const historyMessages = (input.conversationHistory || []).map((m) => ({
-        role: m.role as "user" | "assistant",
-        content: m.content,
-      }));
+      const historyMessages = await buildTrustedHistory(input);
 
       const completion = await ModelProviderRouter.complete({
         systemPrompt: unifiedSystemPrompt,

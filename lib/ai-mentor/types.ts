@@ -310,6 +310,10 @@ export interface StudentProfileContext {
     topic: string;
     actionItemsCount: number;
     mentorFeedbackSummary?: string;
+    sessionDate?: string;
+    recommendations?: string[];
+    openActionItems?: string[];
+    nextSessionFocus?: string;
   }[];
   mockInterviewScorecard?: {
     overallScore: number;
