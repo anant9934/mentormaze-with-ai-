@@ -196,6 +196,10 @@ export const SESSION_DISTILLATIONS_DDL = `
   CREATE INDEX IF NOT EXISTS idx_session_distillations_due ON session_distillations (status, auto_publish_at);
 `;
 
+export async function ensureDistillationsTable(db: any = getDb()) {
+  return ensureTable(db);
+}
+
 async function ensureTable(db: any) {
   if (tableReady) return;
   for (const stmt of SESSION_DISTILLATIONS_DDL.split(";").map((s) => s.trim()).filter(Boolean)) {
@@ -486,7 +490,8 @@ export class SessionDistiller {
       // Claim atomically so two workers can't publish the same record twice.
       const claimed = rowsOf(
         await db.execute(sql`
-          UPDATE session_distillations SET status = 'auto_published', reviewed_at = now()
+          UPDATE session_distillations SET status = 'auto_published', reviewed_at = now(),
+            result = ${JSON.stringify(safe)}::jsonb
           WHERE id = ${rec.id} AND status = 'pending_review' RETURNING id;
         `)
       );

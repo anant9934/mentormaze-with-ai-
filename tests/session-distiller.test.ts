@@ -204,7 +204,10 @@ describe("Post-Session Distiller", () => {
     const recs = JSON.stringify(note.recommended_actions);
     expect(recs).toContain("Pause LeetCode");
     expect(recs).not.toContain("Focus on system design"); // confidence 0.5 needs a human
-    expect((await SessionDistiller.getLatest(bookingId))!.status).toBe("auto_published");
+    const latest = (await SessionDistiller.getLatest(bookingId))!;
+    expect(latest.status).toBe("auto_published");
+    // The stored record (what the student sees) must not keep the withheld override either.
+    expect(latest.result.priority_overrides.every((o) => o.confidence >= 0.8)).toBe(true);
   });
 
   it("refuses without consent", async () => {

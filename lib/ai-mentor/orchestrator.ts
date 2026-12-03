@@ -229,6 +229,12 @@ export class AIMentorOrchestrator {
       studentContext.weakSkills.length,
       currentHintLevel >= 3 ? 3 : 0
     );
+    if (escalation.shouldEscalate && escalation.reason) {
+      // Fire-and-forget: the mentor timeline reads this; it must never slow or break a reply.
+      import("@/lib/mentorship/escalation-log")
+        .then(({ recordEscalation }) => recordEscalation(input.studentUserId, escalation.reason!, escalation.targetDomain))
+        .catch((err) => console.warn("[Orchestrator] escalation log failed:", err?.message || err));
+    }
 
     // 7. Prepare Specialist Execution Context
     const specialistInput: SpecialistExecutionInput = {
